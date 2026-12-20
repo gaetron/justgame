@@ -176,8 +176,9 @@ def _decode(raw: bytes) -> str:
 
 # ----------------------------------------------------------------- job
 class Job:
-    def __init__(self, url: str):
+    def __init__(self, url: str, shelf=None):
         self.id = secrets.token_hex(6)
+        self.shelf = shelf
         self.url = url
         self.state = "running"      # running | done | error | cancelled
         self.phase = "Avvio"
@@ -191,6 +192,16 @@ class Job:
         self.needs_cover = False
         self.stop = False
         self.lock = threading.RLock()
+        self.acked = False
+        self.finished_at = 0.0
+        self.title = None
+        self.early_cover = None
+        self._entry_html = None
+        self.npending = 0
+        self.ndone = 0
+        self.n_inflight = 0
+        self.inflight_total = 0
+        self.inflight_read = 0
 
         self.gid = ""
         self.root: Path = config.GAMES_DIR
@@ -213,14 +224,35 @@ class Job:
         print("[download] " + msg, flush=True)
 
     def to_dict(self) -> dict:
+        try:
+            if self.entry_rel and self._entry_html is None:
+                self._entry_html = self._read_rel(self.entry_rel)
+            if self._entry_html is not None and self.title is None:
+                self.title = self._title(self._entry_html)
+            if self._entry_html is not None and not self.early_cover and self.state == "running":
+                self.early_cover = self._find_cover(self._entry_html)
+        except Exception:  # noqa: BLE001
+            pass
         with self.lock:
+            remaining = max(0, self.inflight_total - self.inflight_read)
+            queued = max(0, self.npending - self.n_inflight)
+            avg = self.bytes / max(1, self.nfiles)
+            est = self.bytes + remaining + queued * avg
+            if self.state == "done":
+                est, progress = self.bytes, 1.0
+            elif self.phase in ("Avvio", "Scarico la pagina"):
+                est, progress = 0, 0.0
+            else:
+                progress = min(0.99, self.bytes / est) if est > 0 else 0.0
+            host = urllib.parse.urlsplit(self.url).hostname or ""
             return {
-                "id": self.id, "state": self.state, "phase": self.phase,
-                "files": self.nfiles, "bytes": self.bytes, "failed": self.nfail,
-                "logs": self.logs[-8:], "error": self.error,
+                "id": self.id, "state": self.state, "phase": self.phase, "url": self.url,
+                "files": self.nfiles, "bytes": self.bytes, "est_total": int(est), "progress": progress,
+                "failed": self.nfail, "logs": self.logs[-8:], "error": self.error,
                 "game_id": self.game["id"] if self.game else None,
-                "name": self.game["name"] if self.game else None,
-                "needs_cover": self.needs_cover,
+                "name": self.game["name"] if self.game else (self.title or host),
+                "needs_cover": self.needs_cover, "has_cover": bool(self.early_cover),
+                "shelf": self.shelf,
             }
 
     def cancel(self) -> None:
@@ -251,6 +283,7 @@ class Job:
             self.error = str(e) or e.__class__.__name__
             self.log("ERRORE: " + self.error)
             self._cleanup()
+        self.finished_at = time.time()
 
     def _cleanup(self) -> None:
         if self.gid:
@@ -320,7 +353,7 @@ class Job:
         sp = urllib.parse.urlsplit(url)
         return path_to_rel(self.label(url), sp.path, ctype)
 
-    def _write(self, rel: str, chunks) -> int:
+    def _write(self, rel: str, chunks, track: bool = False) -> int:
         path = self.files_dir / rel.replace("/", os.sep)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + "." + secrets.token_hex(3) + ".part")
@@ -331,6 +364,10 @@ class Job:
                     self._check()
                     f.write(c)
                     n += len(c)
+                    with self.lock:
+                        self.bytes += len(c)
+                        if track:
+                            self.inflight_read += len(c)
             os.replace(tmp, path)
         except BaseException:
             try:
@@ -338,6 +375,10 @@ class Job:
             except OSError:
                 pass
             raise
+        finally:
+            if track:
+                with self.lock:
+                    self.inflight_read -= n
         return n
 
     def _record(self, rel, url, final, ctype, ce, n, entry=False) -> None:
@@ -349,7 +390,6 @@ class Job:
             self.seen.add(final)
             self.seen.add(url)
             self.nfiles += 1
-            self.bytes += n
             if ce:
                 self.meta[rel] = {"ce": ce, "ct": ctype}
             if "html" in ctype:
@@ -396,10 +436,21 @@ class Job:
                 raise RuntimeError("L'URL non punta a una pagina web (tipo: %s)" % (ctype or "sconosciuto"))
             rel = self._rel_for(final, ctype)
             try:
-                n = self._write(rel, iter(lambda: resp.read(65536), b""))
+                cl = int(resp.headers.get("Content-Length") or 0)
+            except ValueError:
+                cl = 0
+            with self.lock:
+                self.n_inflight += 1
+                self.inflight_total += cl
+            try:
+                n = self._write(rel, iter(lambda: resp.read(65536), b""), track=True)
             except OSError as e:
                 self.log(f"saltato {rel}: {e}")
                 return []
+            finally:
+                with self.lock:
+                    self.n_inflight -= 1
+                    self.inflight_total -= cl
         finally:
             resp.close()
         self._record(rel, url, final, ctype, ce, n, entry)
@@ -580,11 +631,13 @@ class Job:
         try:
             for u in initial:
                 submit(u)
+            self.npending = len(pending)
             while pending:
                 self._check()
                 done, _ = wait(list(pending), timeout=0.5, return_when=FIRST_COMPLETED)
                 for f in done:
                     pending.pop(f, None)
+                    self.ndone += 1
                     try:
                         new = f.result()
                     except Cancelled:
@@ -593,6 +646,7 @@ class Job:
                         new = []
                     for u in new:
                         submit(u)
+                self.npending = len(pending)
         finally:
             try:
                 ex.shutdown(wait=False, cancel_futures=True)
@@ -646,7 +700,7 @@ class Job:
         best, best_key = None, (0, 0)
         words = (("cover", 100), ("thumbnail", 90), ("thumb", 90), ("poster", 80), ("splash", 60),
                  ("banner", 50), ("logo", 40), ("icon", 30))
-        for rel in self.files:
+        for rel in list(self.files):
             if _ext_of(rel) not in IMG_EXT:
                 continue
             name = os.path.basename(rel).lower()
@@ -731,13 +785,13 @@ class Job:
             "main": self.label(self.entry_url), "entry": entry_path,
             "added": int(time.time()), "cover": cover_name, "size": total,
         }
-        library.add(rec)
+        library.add(rec, self.shelf)
         with self.lock:
             self.game = rec
             self.needs_cover = cover_name is None
 
 
-def start_job(url: str) -> Job:
-    job = Job(url)
+def start_job(url: str, shelf=None) -> Job:
+    job = Job(url, shelf)
     job.start()
     return job

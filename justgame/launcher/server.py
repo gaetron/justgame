@@ -348,6 +348,13 @@ class Handler(BaseHTTPRequestHandler):
                 if p.is_file():
                     return self.send_file(p, extra={"Content-Security-Policy": "sandbox"})
             return self.send_text(404, "Nessuna copertina")
+        if path.startswith("/__jg/jobcover/"):
+            job = downloader.JOBS.get(path[len("/__jg/jobcover/"):])
+            if job and job.early_cover:
+                p = job.files_dir / job.early_cover.replace("/", os.sep)
+                if p.is_file():
+                    return self.send_file(p, extra={"Content-Security-Policy": "sandbox"})
+            return self.send_text(404, "Nessuna copertina")
         if path.startswith("/__jg/api/"):
             return self.api(method, path[len("/__jg/api/"):], q)
         return self.send_text(404, "Non trovato")
@@ -391,12 +398,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         if name == "library" and method == "GET":
             return self.send_json({"games": [public_game(g) for g in library.all_games()],
-                                   "version": config.version()})
+                                   "shelves": library.shelves(), "version": config.version()})
         if name == "job" and method == "GET":
             job = downloader.JOBS.get((q.get("id") or [""])[0])
             if not job:
                 return self.send_json({"error": "Operazione non trovata"}, 404)
             return self.send_json(job.to_dict())
+        if name == "jobs" and method == "GET":
+            now = time.time()
+            for k in list(downloader.JOBS):
+                j = downloader.JOBS[k]
+                if j.acked and now - j.finished_at > 60:
+                    downloader.JOBS.pop(k, None)
+            return self.send_json({"jobs": [j.to_dict() for j in list(downloader.JOBS.values()) if not j.acked]})
         if name == "tools" and method == "GET":
             items = []
             if config.TOOLS_DIR.is_dir():
@@ -414,13 +428,21 @@ class Handler(BaseHTTPRequestHandler):
         if method != "POST":
             return self.send_json({"error": "Non trovato"}, 404)
 
+        if name == "layout":
+            return self.send_json({"shelves": library.set_layout(self.body_json().get("shelves"))})
+        if name == "jobs/ack":
+            job = downloader.JOBS.get(str(self.body_json().get("id", "")))
+            if job and job.state != "running":
+                job.acked = True
+            return self.send_json({"ok": True})
         if name == "add":
-            url = str(self.body_json().get("url", "")).strip()
+            body = self.body_json()
+            url = str(body.get("url", "")).strip()
             if url and "://" not in url:
                 url = "https://" + url
             if not re.match(r"^https?://[^\s/]+", url, re.I):
                 return self.send_json({"error": "Inserisci un URL valido (http o https)."}, 400)
-            job = downloader.start_job(url)
+            job = downloader.start_job(url, str(body.get("shelf") or "") or None)
             return self.send_json({"job": job.id})
         if name == "cancel":
             job = downloader.JOBS.get(str(self.body_json().get("job", "")))
