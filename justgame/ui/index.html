@@ -5,7 +5,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#000000">
 <title>just game</title>
-<link rel="icon" type="image/png" href="/__jg/ui/favicon.png">
 <link rel="stylesheet" href="/__jg/ui/style.css">
 </head>
 <body>
@@ -20,11 +19,12 @@
 </header>
 
 <main>
-  <section id="shelf" class="shelf" aria-label="I tuoi giochi"></section>
+  <div id="shelves"></div>
+  <button id="addShelf" class="btn addshelf" type="button">＋ Nuova mensola</button>
   <section id="empty" class="empty" hidden>
     <h2>Lo scaffale è vuoto</h2>
     <p>Incolla l’URL di un webgame e lo scarico per giocarci offline.</p>
-    <button id="emptyAdd" class="btn red" type="button">Aggiungi il primo gioco</button>
+    <button id="emptyAdd" class="btn pri" type="button">Aggiungi il primo gioco</button>
     <div class="plank"></div>
   </section>
 </main>
@@ -45,6 +45,7 @@
   <nav class="sbnav">
     <button id="sbClosegame" class="sbitem danger" type="button" hidden>Chiudi il gioco</button>
     <button id="sbAdd" class="sbitem" type="button">Aggiungi gioco</button>
+    <button id="sbShelf" class="sbitem" type="button">Nuova mensola</button>
     <button id="sbTools" class="sbitem" type="button">Tool <small>presto</small></button>
     <button id="sbUpdate" class="sbitem" type="button">Aggiornamenti <small id="sbVer"></small></button>
     <button id="sbFull" class="sbitem" type="button">Schermo intero</button>
@@ -56,6 +57,7 @@
 <div id="modal" class="modal" hidden>
   <div id="modalBox" class="mbox" role="dialog" aria-modal="true"></div>
 </div>
+<div id="toast" class="toast" hidden></div>
 
 <script src="/__jg/ui/app.js"></script>
 </body>

@@ -22,11 +22,17 @@
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b || {})
   });
 
-  const shelf = $('#shelf');
+  const shelvesEl = $('#shelves');
   const frame = $('#frame');
+  const modal = $('#modal');
+  const box = $('#modalBox');
   let games = [];
+  let shelves = [];
+  let jobs = [];
   let playing = null;
-  let poll = null;
+  let jobTimer = null;
+  let dragId = null;
+  const coverQueue = [];
 
   function fmtSize(b) {
     if (b > 1073741824) return (b / 1073741824).toFixed(1) + ' GB';
@@ -34,20 +40,43 @@
     return Math.max(1, Math.round(b / 1024)) + ' KB';
   }
   function hash(s) { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return h; }
+  function newId() { return 's' + Math.random().toString(36).slice(2, 8); }
+  function shelfName(s, i) { return s.name || ('Mensola ' + (i + 1)); }
+
+  let toastTimer = null;
+  function toast(msg, bad) {
+    const t = $('#toast');
+    t.textContent = msg;
+    t.className = 'toast' + (bad ? ' bad' : '');
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.hidden = true; }, bad ? 7000 : 4000);
+  }
 
   /* ------------------------------------------------------------ libreria */
   async function loadLibrary() {
     const d = await api('library');
     games = d.games;
+    shelves = d.shelves;
     $('#sbVer').textContent = 'v' + d.version;
     render();
   }
 
-  function placeholder(g) { return el('div', 'noc', g.name); }
+  async function saveLayout() {
+    try {
+      const r = await post('layout', { shelves });
+      shelves = r.shelves;
+      render();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  function placeholder(name) { return el('div', 'noc', name); }
 
   function book(g) {
     const b = el('div', 'book');
     b.tabIndex = 0;
+    b.draggable = true;
+    b.dataset.id = g.id;
     b.setAttribute('role', 'button');
     b.setAttribute('aria-label', 'Gioca a ' + g.name);
     b.style.setProperty('--h', (238 + hash(g.id) % 34) + 'px');
@@ -57,28 +86,216 @@
       img.alt = '';
       img.draggable = false;
       img.src = '/__jg/cover/' + encodeURIComponent(g.id) + '?v=' + g.cover_v;
-      img.onerror = () => { img.remove(); c.prepend(placeholder(g)); };
+      img.onerror = () => { img.remove(); c.prepend(placeholder(g.name)); };
       c.append(img);
     } else {
-      c.append(placeholder(g));
+      c.append(placeholder(g.name));
     }
-    c.append(el('div', 'ttl', g.name));
+    const t = el('div', 'ttl', g.name);
+    t.append(el('small', null, fmtSize(g.size)));
+    c.append(t);
     const k = el('button', 'kebab', '⋮');
     k.type = 'button';
+    k.draggable = false;
     k.setAttribute('aria-label', 'Opzioni di ' + g.name);
     k.onclick = (ev) => { ev.stopPropagation(); bookMenu(g, k); };
     b.append(c, k);
     b.onclick = () => play(g);
     b.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); play(g); } };
+    b.ondragstart = (e) => {
+      dragId = g.id;
+      e.dataTransfer.setData('text/plain', g.id);
+      e.dataTransfer.effectAllowed = 'move';
+      setTimeout(() => b.classList.add('dragging'), 0);
+    };
+    b.ondragend = () => {
+      dragId = null;
+      document.querySelectorAll('.dragging, .over').forEach((n) => n.classList.remove('dragging', 'over'));
+    };
     return b;
   }
 
+  function ghostText(j) {
+    if (!(j.est_total > 0)) return 'Avvio…';
+    return Math.round(j.progress * 100) + '% · ' + fmtSize(j.bytes) + ' / ~' + fmtSize(j.est_total);
+  }
+
+  function setGhostCover(node, j) {
+    if (!j.has_cover || node.querySelector('img')) return;
+    const c = node.querySelector('.cover');
+    const img = new Image();
+    img.alt = '';
+    img.draggable = false;
+    img.onload = () => { const n = c.querySelector('.noc'); if (n) n.remove(); c.prepend(img); };
+    img.src = '/__jg/jobcover/' + encodeURIComponent(j.id) + '?v=' + Date.now();
+  }
+
+  function ghost(j) {
+    const b = el('div', 'book ghost');
+    b.dataset.job = j.id;
+    b.style.setProperty('--h', '250px');
+    const c = el('div', 'cover');
+    c.append(placeholder(j.name || '…'));
+    const p = el('div', 'gprog');
+    const bar = el('div', 'gbar');
+    bar.append(el('i'));
+    p.append(el('div', 'gname', j.name || 'Download'), bar, el('div', 'gtxt', ghostText(j)));
+    c.append(p);
+    const x = el('button', 'gcancel', '✕');
+    x.type = 'button';
+    x.title = 'Annulla il download';
+    x.onclick = () => { post('cancel', { job: j.id }).catch(() => {}); x.disabled = true; };
+    b.append(c, x);
+    b.querySelector('.gbar i').style.width = Math.round(j.progress * 100) + '%';
+    setGhostCover(b, j);
+    return b;
+  }
+
+  function updateGhosts() {
+    for (const j of jobs) {
+      const n = shelvesEl.querySelector('[data-job="' + j.id + '"]');
+      if (!n) { render(); return; }
+      n.querySelector('.gname').textContent = j.name || 'Download';
+      n.querySelector('.gtxt').textContent = ghostText(j);
+      n.querySelector('.gbar i').style.width = Math.round(j.progress * 100) + '%';
+      const noc = n.querySelector('.noc');
+      if (noc) noc.textContent = j.name || '…';
+      setGhostCover(n, j);
+    }
+  }
+
+  function shelfEl(s, si, map, q) {
+    const sec = el('section', 'shelfwrap');
+    const head = el('div', 'shead');
+    const nm = el('button', 'sname', shelfName(s, si));
+    nm.type = 'button';
+    nm.title = 'Rinomina la mensola';
+    nm.onclick = () => renameShelf(s, si);
+    head.append(nm);
+    const mk = (label, title, fn) => {
+      const b = el('button', 'sbtn', label);
+      b.type = 'button';
+      b.title = title;
+      b.onclick = fn;
+      head.append(b);
+    };
+    if (si > 0) mk('↑', 'Sposta la mensola in alto', () => shiftShelf(si, -1));
+    if (si < shelves.length - 1) mk('↓', 'Sposta la mensola in basso', () => shiftShelf(si, 1));
+    if (shelves.length > 1) mk('✕', 'Rimuovi la mensola', () => removeShelf(si));
+    sec.append(head);
+
+    const grid = el('div', 'shelf');
+    grid.dataset.sid = s.id;
+    s.games.forEach((id) => {
+      const g = map[id];
+      if (!g || (q && !g.name.toLowerCase().includes(q))) return;
+      grid.append(book(g));
+    });
+    jobs.forEach((j) => {
+      const target = shelves.some((x) => x.id === j.shelf) ? j.shelf : shelves[0].id;
+      if (target === s.id) grid.append(ghost(j));
+    });
+
+    grid.ondragover = (e) => { if (!dragId) return; e.preventDefault(); grid.classList.add('over'); };
+    grid.ondragleave = (e) => { if (!grid.contains(e.relatedTarget)) grid.classList.remove('over'); };
+    grid.ondrop = (e) => {
+      if (!dragId) return;
+      e.preventDefault();
+      grid.classList.remove('over');
+      let before = null;
+      const books = Array.from(grid.querySelectorAll('.book:not(.ghost)')).filter((n) => n.dataset.id !== dragId);
+      for (const n of books) {
+        const r = n.getBoundingClientRect();
+        if (e.clientY < r.top || (e.clientY <= r.bottom && e.clientX < r.left + r.width / 2)) { before = n.dataset.id; break; }
+      }
+      moveGame(dragId, s.id, before);
+    };
+    sec.append(grid);
+    return sec;
+  }
+
   function render() {
+    closeBookMenu();
     const q = ($('#search').value || '').trim().toLowerCase();
-    shelf.innerHTML = '';
-    games.filter((g) => !q || g.name.toLowerCase().includes(q)).forEach((g) => shelf.append(book(g)));
-    $('#empty').hidden = games.length > 0;
-    shelf.hidden = games.length === 0;
+    const map = {};
+    games.forEach((g) => { map[g.id] = g; });
+    const empty = games.length === 0 && jobs.length === 0;
+    $('#empty').hidden = !empty;
+    shelvesEl.hidden = empty;
+    $('#addShelf').hidden = empty;
+    shelvesEl.innerHTML = '';
+    if (!shelves.length) return;
+    shelves.forEach((s, si) => shelvesEl.append(shelfEl(s, si, map, q)));
+  }
+
+  /* ------------------------------------------------------------ mensole */
+  async function moveGame(id, toId, beforeId) {
+    const t = shelves.find((s) => s.id === toId);
+    if (!t) return;
+    shelves.forEach((s) => { s.games = s.games.filter((x) => x !== id); });
+    const i = beforeId ? t.games.indexOf(beforeId) : -1;
+    if (i < 0) t.games.push(id); else t.games.splice(i, 0, id);
+    render();
+    await saveLayout();
+  }
+
+  function addShelf() {
+    closeSidebar(true);
+    shelves.push({ id: newId(), name: '', games: [] });
+    render();
+    saveLayout();
+    window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+  }
+
+  function shiftShelf(i, d) {
+    const j = i + d;
+    if (j < 0 || j >= shelves.length) return;
+    const t = shelves[i]; shelves[i] = shelves[j]; shelves[j] = t;
+    render();
+    saveLayout();
+  }
+
+  function removeShelf(i) {
+    const s = shelves[i];
+    const dest = shelves[i === 0 ? 1 : i - 1];
+    dest.games = dest.games.concat(s.games);
+    shelves.splice(i, 1);
+    if (s.games.length) toast('I giochi sono passati in «' + shelfName(dest, shelves.indexOf(dest)) + '»');
+    render();
+    saveLayout();
+  }
+
+  function renameShelf(s, si) {
+    openModal('Nome della mensola', (body) => {
+      const inp = el('input', 'field');
+      inp.value = s.name;
+      inp.maxLength = 40;
+      inp.placeholder = 'Mensola ' + (si + 1);
+      const save = btn('Salva', 'pri', () => { s.name = inp.value.trim(); closeModal(); render(); saveLayout(); });
+      inp.onkeydown = (e) => { if (e.key === 'Enter') save.click(); };
+      const row = el('div', 'row');
+      row.append(btn('Annulla', '', closeModal), save);
+      body.append(inp, row);
+      setTimeout(() => { inp.focus(); inp.select(); }, 50);
+    });
+  }
+
+  function moveMenu(g) {
+    openModal('Sposta «' + g.name + '»', (body) => {
+      body.append(el('p', 'hint', 'Scegli la mensola. Sul computer puoi anche trascinare il libro.'));
+      shelves.forEach((s, i) => {
+        body.append(btn(shelfName(s, i), 'wide', () => { closeModal(); moveGame(g.id, s.id, null); }));
+      });
+      body.append(btn('＋ Nuova mensola', 'wide', () => {
+        const ns = { id: newId(), name: '', games: [] };
+        shelves.push(ns);
+        closeModal();
+        moveGame(g.id, ns.id, null);
+      }));
+      const row = el('div', 'row');
+      row.append(btn('Annulla', '', closeModal));
+      body.append(row);
+    });
   }
 
   /* ------------------------------------------------------------ menu del libro */
@@ -92,6 +309,7 @@
       b.onclick = () => { closeBookMenu(); fn(); };
       m.append(b);
     };
+    item('Sposta in un’altra mensola', () => moveMenu(g));
     item('Cambia copertina', () => askCover(g.id, g.name, true));
     item('Rinomina', () => renameGame(g));
     item('Elimina', () => deleteGame(g));
@@ -104,10 +322,7 @@
   document.addEventListener('click', (e) => { if (!e.target.closest('.bmenu')) closeBookMenu(); });
 
   /* ------------------------------------------------------------ modale */
-  const modal = $('#modal');
-  const box = $('#modalBox');
   function openModal(title, build) {
-    stopPoll();
     box.innerHTML = '';
     box.append(el('h2', null, title));
     const body = el('div');
@@ -117,13 +332,12 @@
     document.body.classList.add('modal-open');
   }
   function closeModal() {
-    stopPoll();
     modal.hidden = true;
     box.innerHTML = '';
     document.body.classList.remove('modal-open');
+    maybeAskCover();
   }
-  function stopPoll() { if (poll) { clearInterval(poll); poll = null; } }
-  modal.addEventListener('mousedown', (e) => { if (e.target === modal && !$('.prog:not([hidden])', box)) closeModal(); });
+  modal.addEventListener('mousedown', (e) => { if (e.target === modal) closeModal(); });
 
   function btn(label, cls, fn) {
     const b = el('button', 'btn' + (cls ? ' ' + cls : ''), label);
@@ -132,75 +346,90 @@
     return b;
   }
 
-  /* ------------------------------------------------------------ aggiungi gioco */
+  /* ------------------------------------------------------------ aggiungi gioco (in background) */
   function openAdd() {
-    closeSidebar();
+    closeSidebar(true);
     openModal('Aggiungi gioco', (body) => {
-      body.append(el('p', 'hint', 'Incolla l’URL della pagina del gioco: scarico tutti i file per giocarci offline.'));
+      body.append(el('p', 'hint', 'Incolla l’URL della pagina del gioco. Il download parte in background: intanto puoi usare la libreria.'));
       const inp = el('input', 'field');
       inp.type = 'url';
       inp.placeholder = 'https://…';
       inp.autocomplete = 'off';
       inp.spellcheck = false;
-      const prog = el('div', 'prog');
-      prog.hidden = true;
-      const stat = el('div', 'pstat', 'Avvio…');
-      const bar = el('div', 'bar');
-      bar.append(el('i'));
-      const log = el('div', 'plog');
-      prog.append(stat, bar, log);
       const err = el('p', 'err');
       err.hidden = true;
+      const go = btn('Scarica', 'pri');
       const row = el('div', 'row');
-      const cancel = btn('Annulla', '', closeModal);
-      const go = btn('Scarica', 'red');
-      row.append(cancel, go);
-      body.append(inp, err, prog, row);
+      row.append(btn('Annulla', '', closeModal), go);
+      body.append(inp, err, row);
       setTimeout(() => inp.focus(), 50);
       inp.onkeydown = (e) => { if (e.key === 'Enter') go.click(); };
-
       go.onclick = async () => {
         const url = inp.value.trim();
         if (!url) { inp.focus(); return; }
-        err.hidden = true;
-        let job;
-        try { job = (await post('add', { url })).job; } catch (e) { err.textContent = e.message; err.hidden = false; return; }
-        inp.hidden = true;
-        go.hidden = true;
-        prog.hidden = false;
-        cancel.textContent = 'Interrompi';
-        cancel.onclick = () => { post('cancel', { job }).catch(() => {}); };
-        poll = setInterval(async () => {
-          let j;
-          try { j = await api('job?id=' + encodeURIComponent(job)); } catch (e) { return; }
-          const mb = (j.bytes / 1048576).toFixed(1);
-          stat.textContent = j.phase + ' · ' + j.files + ' file · ' + mb + ' MB';
-          log.textContent = j.logs.join('\n');
-          if (j.state === 'running') return;
-          stopPoll();
-          if (j.state === 'done') {
-            await loadLibrary();
-            closeModal();
-            if (j.needs_cover) askCover(j.game_id, j.name, false);
-          } else if (j.state === 'cancelled') {
-            closeModal();
-          } else {
-            bar.hidden = true;
-            stat.textContent = 'Download non riuscito';
-            err.textContent = j.error || 'Errore sconosciuto.';
-            err.hidden = false;
-            cancel.textContent = 'Chiudi';
-            cancel.onclick = closeModal;
-            go.hidden = false;
-            go.textContent = 'Riprova';
-            go.onclick = () => { closeModal(); openAdd(); };
-          }
-        }, 700);
+        go.disabled = true;
+        try {
+          await post('add', { url, shelf: shelves.length ? shelves[0].id : '' });
+        } catch (e) {
+          err.textContent = e.message;
+          err.hidden = false;
+          go.disabled = false;
+          return;
+        }
+        closeModal();
+        toast('Download avviato');
+        startJobs(true);
       };
     });
   }
 
+  /* ------------------------------------------------------------ download in background */
+  function startJobs(now) {
+    if (jobTimer && !now) return;
+    clearTimeout(jobTimer);
+    jobTimer = setTimeout(tickJobs, now ? 0 : 900);
+  }
+
+  async function tickJobs() {
+    jobTimer = null;
+    let list;
+    try { list = (await api('jobs')).jobs; } catch (e) { jobTimer = setTimeout(tickJobs, 2500); return; }
+    const prev = jobs.map((j) => j.id).join();
+    const running = list.filter((j) => j.state === 'running');
+    const finished = list.filter((j) => j.state !== 'running');
+    jobs = running;
+    let reload = false;
+    for (const j of finished) {
+      await post('jobs/ack', { id: j.id }).catch(() => {});
+      if (j.state === 'done') {
+        reload = true;
+        toast('«' + j.name + '» scaricato (' + fmtSize(j.bytes) + ')');
+        if (j.needs_cover) coverQueue.push({ id: j.game_id, name: j.name });
+      } else if (j.state === 'error') {
+        reload = true;
+        toast('Download non riuscito: ' + (j.error || 'errore sconosciuto'), true);
+      } else {
+        reload = true;
+      }
+    }
+    if (reload) {
+      try { await loadLibrary(); } catch (e) { render(); }
+    } else if (running.map((j) => j.id).join() !== prev) {
+      render();
+    } else {
+      updateGhosts();
+    }
+    maybeAskCover();
+    if (running.length) jobTimer = setTimeout(tickJobs, 900);
+  }
+
   /* ------------------------------------------------------------ copertina */
+  function maybeAskCover() {
+    if (!modal.hidden || playing || !coverQueue.length) return;
+    const c = coverQueue.shift();
+    askCover(c.id, c.name, false);
+  }
+
   function askCover(id, name, manual) {
     openModal('Copertina', (body) => {
       body.append(el('p', 'hint', manual
@@ -230,7 +459,7 @@
           await done();
         } catch (e) { fail(e); }
       };
-      const pick = btn('Scegli un file', 'red', () => file.click());
+      const pick = btn('Scegli un file', 'pri', () => file.click());
       const useUrl = btn('Usa l’URL', '', async () => {
         if (!url.value.trim()) { url.focus(); return; }
         try { await post('cover_url', { id, url: url.value.trim() }); await done(); } catch (e) { fail(e); }
@@ -249,7 +478,7 @@
       inp.maxLength = 60;
       const err = el('p', 'err');
       err.hidden = true;
-      const save = btn('Salva', 'red', async () => {
+      const save = btn('Salva', 'pri', async () => {
         try { await post('rename', { id: g.id, name: inp.value }); await loadLibrary(); closeModal(); }
         catch (e) { err.textContent = e.message; err.hidden = false; }
       });
@@ -265,7 +494,7 @@
     openModal('Elimina gioco', (body) => {
       body.append(el('p', 'hint', 'Elimino «' + g.name + '» e tutti i suoi file (' + fmtSize(g.size) + '). Non si può annullare.'));
       const row = el('div', 'row');
-      row.append(btn('Annulla', '', closeModal), btn('Elimina', 'red', async () => {
+      row.append(btn('Annulla', '', closeModal), btn('Elimina', 'pri', async () => {
         await post('delete', { id: g.id }).catch(() => {});
         await loadLibrary();
         closeModal();
@@ -276,7 +505,7 @@
 
   /* ------------------------------------------------------------ tool */
   async function openTools() {
-    closeSidebar();
+    closeSidebar(true);
     let tools = [];
     try { tools = (await api('tools')).tools; } catch (e) { /* ignora */ }
     openModal('Tool', (body) => {
@@ -294,7 +523,7 @@
 
   /* ------------------------------------------------------------ aggiornamenti */
   function openUpdate() {
-    closeSidebar();
+    closeSidebar(true);
     openModal('Aggiornamenti', (body) => {
       const dl = el('dl', 'kv');
       const cur = el('dd', null, '…');
@@ -306,11 +535,10 @@
       repo.autocomplete = 'off';
       repo.spellcheck = false;
       const row = el('div', 'row');
-      const close = btn('Chiudi', '', closeModal);
       const check = btn('Controlla ora', '');
-      const apply = btn('Aggiorna', 'red');
+      const apply = btn('Aggiorna', 'pri');
       apply.hidden = true;
-      row.append(close, check, apply);
+      row.append(btn('Chiudi', '', closeModal), check, apply);
       body.append(dl, msg, repo, row);
 
       function show(r) {
@@ -375,6 +603,7 @@
     $('#sbClosegame').hidden = true;
     document.title = 'just game';
     closeSidebar(true);
+    maybeAskCover();
   }
 
   function focusGame() { try { frame.focus(); frame.contentWindow.focus(); } catch (e) { /* ignora */ } }
@@ -415,6 +644,8 @@
   $('#backdrop').onclick = () => closeSidebar();
   $('#sbAdd').onclick = openAdd;
   $('#emptyAdd').onclick = openAdd;
+  $('#sbShelf').onclick = addShelf;
+  $('#addShelf').onclick = addShelf;
   $('#sbTools').onclick = openTools;
   $('#sbUpdate').onclick = openUpdate;
   $('#sbFull').onclick = toggleFullscreen;
@@ -440,9 +671,10 @@
   api('ping').catch(() => {});
 
   loadLibrary().catch((e) => {
-    shelf.hidden = true;
+    shelvesEl.hidden = true;
+    $('#addShelf').hidden = true;
     $('#empty').hidden = false;
     $('#empty h2').textContent = 'Impossibile caricare la libreria';
     $('#empty p').textContent = e.message;
-  });
+  }).then(() => startJobs(true));
 })();
