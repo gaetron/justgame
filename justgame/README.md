@@ -4,10 +4,10 @@ Libreria di webgame offline: incolli l'URL, scarica i file, giochi dallo scaffal
 
 ## Linux (tutte le distro)
 
-    curl -fsSL https://raw.githubusercontent.com/gaetron/justgame/main/install.sh | sudo sh
+    cd /tmp && rm -rf jgs && mkdir jgs && curl -fsSL https://codeload.github.com/gaetron/justgame/tar.gz/refs/heads/main | tar -xz -C jgs && tar -czf jgs/app.tgz -C jgs/justgame-main justgame && sudo env JG_TARBALL=/tmp/jgs/app.tgz sh jgs/justgame-main/justgame/install.sh
 
-Poi: `justgame` da terminale oppure dal menu delle app.
-Aggiornare: `justgame --update` - Disinstallare: `justgame --uninstall`
+Poi: da terminale
+Aggiornare: `justgame --update`, Disinstallare: `justgame --uninstall`
 
 Installa in /opt/justgame. Serve solo Python 3.8+ (l'installer lo aggiunge se manca).
 
