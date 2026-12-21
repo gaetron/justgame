@@ -585,15 +585,12 @@
   /* ------------------------------------------------------------ gioco */
   function gameOrigin(g) { return 'http://' + g.id + '.localhost' + (location.port ? ':' + location.port : ''); }
 
-  function play(g) {
-    playing = g;
-    const path = g.entry.split('/').map(encodeURIComponent).join('/');
-    frame.src = gameOrigin(g) + path;
-    $('#player').hidden = false;
-    $('#sbClosegame').hidden = false;
-    document.title = g.name + ' · just game';
-    closeSidebar(true);
-    setTimeout(focusGame, 300);
+  async function play(g) {
+    try {
+      const r = await post('launch', { id: g.id });
+      if (r.mode === 'navigate') location.href = r.url;   // senza finestra app (es. Android): stessa scheda
+      else toast('Avvio «' + g.name + '»…');
+    } catch (e) { toast(e.message, true); }
   }
 
   function closeGame() {
