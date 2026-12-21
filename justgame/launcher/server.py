@@ -10,11 +10,12 @@ import mimetypes
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import config, downloader, library, updater
 
@@ -283,6 +284,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(404, "Gioco non trovato", True)
         sp = urlsplit(self.path)
         path = unquote(sp.path)
+        STATE["last_ping"] = time.time()
+        if method == "POST" and path == "/__jg/ping":
+            try:
+                self.read_body(64)
+            except Exception:  # noqa: BLE001
+                pass
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if method == "POST" and path == "/__jg/log":
             try:
                 txt = self.read_body(8192).decode("utf-8", "replace").strip()
@@ -296,7 +307,9 @@ class Handler(BaseHTTPRequestHandler):
         if method not in ("GET", "HEAD"):
             return self.send_text(405, "Metodo non consentito", True)
         if path == "/__jg/bridge.js":
-            return self.send_file(config.UI_DIR / "bridge.js", game=True)
+            js = (config.UI_DIR / "bridge.js").read_text("utf-8").replace(
+                "__LAUNCHER__", "http://127.0.0.1:%d/" % STATE["port"])
+            return self.send_bytes(js.encode("utf-8"), "text/javascript; charset=utf-8", 200, True)
         base = config.GAMES_DIR / gid / "files"
         label, rest = g["main"], path
         m = re.match(r"/__h/([^/]+)(/.*)?$", path)
@@ -435,6 +448,19 @@ class Handler(BaseHTTPRequestHandler):
             if job and job.state != "running":
                 job.acked = True
             return self.send_json({"ok": True})
+        if name == "launch":
+            g = library.get(str(self.body_json().get("id", "")))
+            if not g:
+                return self.send_json({"error": "Gioco non trovato"}, 404)
+            url = "http://%s.localhost:%d%s" % (g["id"], STATE["port"], quote(g.get("entry", "/"), safe="/"))
+            base = STATE.get("app_base")
+            if base:
+                try:
+                    subprocess.Popen(base + ["--app=" + url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return self.send_json({"mode": "window"})
+                except OSError:
+                    pass
+            return self.send_json({"mode": "navigate", "url": url})
         if name == "add":
             body = self.body_json()
             url = str(body.get("url", "")).strip()

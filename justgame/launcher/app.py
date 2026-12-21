@@ -81,6 +81,7 @@ def open_ui(url: str):
             args.append(f"--user-data-dir={profile}")
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             args.append("--no-sandbox")
+        server.STATE["app_base"] = [a for a in args if not a.startswith("--app=")]
         try:
             return subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
