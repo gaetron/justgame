@@ -1,6 +1,8 @@
 (function () {
   'use strict';
 
+  const TOKEN = (document.querySelector('meta[name="jg-token"]') || {}).content || '';
+
   const $ = (s, r) => (r || document).querySelector(s);
   function el(tag, cls, txt) {
     const e = document.createElement(tag);
@@ -11,7 +13,7 @@
 
   async function api(path, opt) {
     const o = Object.assign({}, opt || {});
-    o.headers = Object.assign({ 'X-JG': '1' }, o.headers || {});
+    o.headers = Object.assign({ 'X-JG': TOKEN }, o.headers || {});
     const r = await fetch('/__jg/api/' + path, o);
     let j = {};
     try { j = await r.json(); } catch (e) { /* risposta vuota */ }
@@ -27,6 +29,7 @@
   const modal = $('#modal');
   const box = $('#modalBox');
   let games = [];
+  let mods = [];
   let shelves = [];
   let jobs = [];
   let playing = null;
@@ -57,6 +60,7 @@
   async function loadLibrary() {
     const d = await api('library');
     games = d.games;
+    mods = d.mods || [];
     shelves = d.shelves;
     $('#sbVer').textContent = 'v' + d.version;
     render();
@@ -312,6 +316,7 @@
     item('Sposta in un’altra mensola', () => moveMenu(g));
     item('Cambia copertina', () => askCover(g.id, g.name, true));
     item('Rinomina', () => renameGame(g));
+    item('Aggiungi mod', () => modsDialog(g));
     item('Elimina', () => deleteGame(g));
     document.body.append(m);
     const r = anchor.getBoundingClientRect();
@@ -452,7 +457,7 @@
         if (!f) return;
         try {
           const r = await fetch('/__jg/api/cover?id=' + encodeURIComponent(id), {
-            method: 'POST', headers: { 'X-JG': '1', 'Content-Type': f.type || 'application/octet-stream' }, body: f
+            method: 'POST', headers: { 'X-JG': TOKEN, 'Content-Type': f.type || 'application/octet-stream' }, body: f
           });
           const j = await r.json().catch(() => ({}));
           if (!r.ok) throw new Error(j.error || 'Caricamento non riuscito.');
@@ -468,6 +473,85 @@
       const row = el('div', 'row');
       row.append(skip, useUrl, pick);
       body.append(url, err, file, row);
+    });
+  }
+
+  function modsDialog(g0) {
+    openModal('Mod · ' + g0.name, (body) => {
+      const err = el('p', 'err');
+      err.hidden = true;
+      const fail = (e) => { err.textContent = e.message; err.hidden = false; };
+      const file = el('input');
+      file.type = 'file';
+      file.accept = '.js,.css';
+      file.hidden = true;
+
+      function draw() {
+        const g = games.find((x) => x.id === g0.id) || g0;
+        const cur = g.mods || [];
+        body.innerHTML = '';
+        err.hidden = true;
+
+        body.append(el('p', 'mh', 'Mod di questo gioco'));
+        const mine = cur.map((id) => mods.find((m) => m.id === id)).filter(Boolean);
+        if (!mine.length) {
+          body.append(el('p', 'hint', 'Nessuna mod attiva.'));
+        } else {
+          const list = el('div', 'modlist');
+          mine.forEach((m) => {
+            const row = el('div', 'modrow');
+            const nm = el('span', null, m.name);
+            nm.append(el('small', null, m.ext.slice(1).toUpperCase() + ' · ' + fmtSize(m.size)));
+            row.append(nm, btn('Rimuovi', '', async () => {
+              try { await post('mod/set', { id: g.id, mods: cur.filter((x) => x !== m.id) }); await loadLibrary(); draw(); }
+              catch (e) { fail(e); }
+            }));
+            list.append(row);
+          });
+          body.append(list);
+        }
+
+        body.append(el('p', 'mh', 'Mod già salvate'));
+        const free = mods.filter((m) => !cur.includes(m.id));
+        if (!free.length) {
+          body.append(el('p', 'hint', 'Nessun’altra mod salvata.'));
+        } else {
+          const sel = el('select', 'field');
+          free.forEach((m) => {
+            const o = el('option', null, m.name + ' (' + m.ext.slice(1) + ', ' + fmtSize(m.size) + ')');
+            o.value = m.id;
+            sel.append(o);
+          });
+          body.append(sel, btn('Aggiungi la mod selezionata', 'pri', async () => {
+            try { await post('mod/set', { id: g.id, mods: cur.concat(sel.value) }); await loadLibrary(); draw(); }
+            catch (e) { fail(e); }
+          }));
+        }
+
+        body.append(el('p', 'mh', 'Carica una nuova mod'));
+        body.append(el('p', 'hint', 'File .js o .css. Viene salvata, parte ogni volta che apri il gioco e potrai riusarla su altri giochi.'));
+        body.append(btn('Scegli un file…', '', () => file.click()), file, err);
+        const row = el('div', 'row');
+        row.append(btn('Chiudi', '', closeModal));
+        body.append(row);
+      }
+
+      file.onchange = async () => {
+        const f = file.files[0];
+        file.value = '';
+        if (!f) return;
+        try {
+          const r = await fetch('/__jg/api/mod/upload?id=' + encodeURIComponent(g0.id) + '&name=' + encodeURIComponent(f.name), {
+            method: 'POST', headers: { 'X-JG': TOKEN, 'Content-Type': 'application/octet-stream' }, body: f
+          });
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(j.error || 'Caricamento non riuscito.');
+          await loadLibrary();
+          draw();
+          toast('Mod «' + j.mod.name + '» aggiunta');
+        } catch (e) { fail(e); }
+      };
+      draw();
     });
   }
 
@@ -585,12 +669,81 @@
   /* ------------------------------------------------------------ gioco */
   function gameOrigin(g) { return 'http://' + g.id + '.localhost' + (location.port ? ':' + location.port : ''); }
 
+  /* ------------------------------------------------------------ salvataggi: ripristino da disco */
+  function b64ToBuf(b) {
+    const s = atob(b), u = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+    return u.buffer;
+  }
+  function dec(x) {
+    if (x === null || typeof x !== 'object') return x;
+    switch (x.$) {
+      case 'undef': return undefined;
+      case 'num': return Number(x.d);
+      case 'date': return new Date(x.d);
+      case 'ab': return b64ToBuf(x.d);
+      case 'ta': { const buf = b64ToBuf(x.d); return x.t === 'DataView' ? new DataView(buf) : new window[x.t](buf); }
+      case 'blob': return new Blob([b64ToBuf(x.d)], { type: x.type });
+      case 'a': return x.d.map(dec);
+      case 'o': { const o = {}; for (const k of Object.keys(x.d)) o[k] = dec(x.d[k]); return o; }
+      default: return null;
+    }
+  }
+  function delDb(name) {
+    return new Promise((res) => {
+      const rq = indexedDB.deleteDatabase(name);
+      rq.onsuccess = rq.onerror = rq.onblocked = () => res();
+      setTimeout(res, 4000);
+    });
+  }
+  function restoreDb(d) {
+    return new Promise((resolve, reject) => {
+      const rq = indexedDB.open(d.name, d.version);
+      rq.onupgradeneeded = () => {
+        const db = rq.result;
+        for (const s of d.stores) {
+          const st = db.createObjectStore(s.name, { keyPath: s.keyPath, autoIncrement: s.autoIncrement });
+          for (const ix of s.indexes) st.createIndex(ix.name, ix.keyPath, { unique: ix.unique, multiEntry: ix.multiEntry });
+        }
+      };
+      rq.onerror = () => reject(rq.error);
+      rq.onsuccess = () => {
+        const db = rq.result;
+        if (!d.stores.length) { db.close(); resolve(); return; }
+        const tx = db.transaction(d.stores.map((s) => s.name), 'readwrite');
+        for (const s of d.stores) {
+          const st = tx.objectStore(s.name);
+          for (const rec of s.records) {
+            if (st.keyPath !== null) st.put(dec(rec[1])); else st.put(dec(rec[1]), dec(rec[0]));
+          }
+        }
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
+      };
+    });
+  }
+  // Ripristina i salvataggi del gioco (da games/<id>/saves/) nella memoria del browser prima di aprirlo.
+  // Se il gioco non ha ancora salvataggi su disco, non tocca nulla.
+  async function prepareSaves(gid) {
+    const r = await fetch('/play/' + encodeURIComponent(gid) + '/__jg/save', { cache: 'no-store' });
+    if (!r.ok) return;
+    const snap = await r.json();
+    if (!snap || snap.v !== 1) return;
+    localStorage.clear();
+    sessionStorage.clear();
+    if (indexedDB.databases) {
+      for (const db of await indexedDB.databases()) { if (db.name) await delDb(db.name); }
+    }
+    for (const k of Object.keys(snap.ls || {})) localStorage.setItem(k, snap.ls[k]);
+    for (const d of (snap.idb || [])) {
+      try { await restoreDb(d); } catch (e) { console.error('ripristino', d.name, e); }
+    }
+  }
+
   async function play(g) {
-    try {
-      const r = await post('launch', { id: g.id });
-      if (r.mode === 'navigate') location.href = r.url;   // senza finestra app (es. Android): stessa scheda
-      else toast('Avvio «' + g.name + '»…');
-    } catch (e) { toast(e.message, true); }
+    // stessa finestra: il gioco e la libreria hanno la stessa origine (/play/<id>/)
+    try { await prepareSaves(g.id); } catch (e) { console.error('salvataggi', e); }
+    location.href = '/play/' + encodeURIComponent(g.id) + g.entry.split('/').map(encodeURIComponent).join('/');
   }
 
   function closeGame() {

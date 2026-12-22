@@ -113,3 +113,50 @@ def set_layout(shelves_in) -> list:
         data = _normalize(data)
         _save(data)
         return data["shelves"]
+
+
+# ------------------------------------------------------------ mod (file .js / .css riusabili)
+def mods() -> list:
+    with _lock:
+        m = _load().get("mods")
+        return list(m) if isinstance(m, list) else []
+
+
+def get_mod(mid: str):
+    for m in mods():
+        if m.get("id") == mid:
+            return m
+    return None
+
+
+def find_mod_by_sha(sha: str):
+    for m in mods():
+        if m.get("sha") == sha:
+            return m
+    return None
+
+
+def add_mod(rec: dict) -> None:
+    with _lock:
+        data = _load()
+        lst = data.get("mods") if isinstance(data.get("mods"), list) else []
+        lst.append(rec)
+        data["mods"] = lst
+        _save(data)
+
+
+def set_game_mods(gid: str, ids):
+    """Imposta le mod attive di un gioco. Ritorna la lista pulita, o None se il gioco non esiste."""
+    with _lock:
+        data = _load()
+        valid = {m.get("id") for m in (data.get("mods") or [])}
+        clean = []
+        for i in (ids if isinstance(ids, list) else []):
+            if isinstance(i, str) and i in valid and i not in clean:
+                clean.append(i)
+        for g in data["games"]:
+            if g.get("id") == gid:
+                g["mods"] = clean
+                _save(data)
+                return clean
+    return None

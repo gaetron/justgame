@@ -179,6 +179,9 @@ class Job:
     def __init__(self, url: str, shelf=None):
         self.id = secrets.token_hex(6)
         self.shelf = shelf
+        self.orig_url = url
+        self.itch_title = None
+        self.itch_cover_rel = None
         self.url = url
         self.state = "running"      # running | done | error | cancelled
         self.phase = "Avvio"
@@ -297,6 +300,7 @@ class Job:
         self.root = config.GAMES_DIR / self.gid
         self.files_dir = self.root / "files"
         self.files_dir.mkdir(parents=True)
+        self._itch_prepare()
 
         self.phase = "Scarico la pagina"
         if self._try_browser():
@@ -311,6 +315,66 @@ class Job:
         self._check()
         self.phase = "Preparo il gioco"
         self._finalize()
+
+    ITCH_IFRAME_RE = re.compile(r"https?://[\w.-]*itch\.zone/html/\d+/[^\"'\s<>\\]*")
+
+    def _is_itch(self) -> bool:
+        host = (urllib.parse.urlsplit(self.url).hostname or "").lower()
+        return host == "itch.io" or host.endswith(".itch.io")
+
+    def _itch_prepare(self) -> None:
+        """Pagina di un gioco su itch.io: scarica solo il gioco (il riquadro incorporato),
+        non il resto della pagina (banner, podcast, immagini di altri giochi...)."""
+        if not self._is_itch():
+            return
+        try:
+            with http_open(self.url) as r:
+                text = _decode(r.read(3 * 1024 * 1024))
+        except Exception:  # noqa: BLE001
+            return
+        flat = htmllib.unescape(htmllib.unescape(text)).replace("\\/", "/")
+        m = self.ITCH_IFRAME_RE.search(flat)
+        if not m:
+            self.log("itch.io: non trovo il riquadro del gioco, scarico la pagina intera")
+            return
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+        if title_m:
+            t = re.sub(r"\s+", " ", htmllib.unescape(title_m.group(1))).strip()
+            t = re.sub(r"\s*[-|]\s*itch\.io\s*$", "", t, flags=re.I)
+            t = re.sub(r"\s+by\s+.+$", "", t)
+            self.itch_title = t[:60] or None
+        for tag in META_RE.finditer(text):
+            a = _attrs(tag.group(0))
+            key = (a.get("property") or a.get("name") or "").lower()
+            if key in ("og:image", "twitter:image") and a.get("content"):
+                self._itch_cover(urllib.parse.urljoin(self.url, a["content"]))
+                break
+        self.title = self.itch_title
+        self.url = m.group(0)
+        self.log("itch.io: scarico solo il gioco (" + self.url + ")")
+
+    def _itch_cover(self, url: str) -> None:
+        try:
+            with http_open(url) as r:
+                data = r.read(8 * 1024 * 1024)
+        except Exception:  # noqa: BLE001
+            return
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            ext = ".png"
+        elif data[:3] == b"\xff\xd8\xff":
+            ext = ".jpg"
+        elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            ext = ".webp"
+        elif data[:6] in (b"GIF87a", b"GIF89a"):
+            ext = ".gif"
+        else:
+            return
+        rel = "__itch/cover" + ext
+        path = self.files_dir / "__itch" / ("cover" + ext)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        self.itch_cover_rel = rel
+        self.early_cover = rel
 
     def _hints(self) -> list:
         """File tipici di alcuni motori web, da provare anche se la pagina non li cita in chiaro."""
@@ -755,8 +819,8 @@ class Job:
 
     def _finalize(self) -> None:
         entry_html = self._read_rel(self.entry_rel)
-        name = self._title(entry_html)
-        cover_rel = self._find_cover(entry_html)
+        name = self.itch_title or self._title(entry_html)
+        cover_rel = self.itch_cover_rel or self._find_cover(entry_html)
         cover_name = None
         if cover_rel:
             src = self.files_dir / cover_rel.replace("/", os.sep)
@@ -781,7 +845,7 @@ class Job:
                 except OSError:
                     pass
         rec = {
-            "id": self.gid, "name": name, "url": self.url,
+            "id": self.gid, "name": name, "url": self.orig_url,
             "main": self.label(self.entry_url), "entry": entry_path,
             "added": int(time.time()), "cover": cover_name, "size": total,
         }

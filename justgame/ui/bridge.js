@@ -7,6 +7,8 @@
   window.__jgBridge = true;
 
   var LAUNCHER = '__LAUNCHER__';
+  var PM = location.pathname.match(/^\/play\/([a-z0-9-]+)\//);
+  var BASE = PM ? '/play/' + PM[1] : '';
   var isTop = window.top === window;
 
   /* ---------------------------------------------------------- log verso il terminale */
@@ -15,9 +17,9 @@
     if (sent++ > 300) return;
     var body = kind + ': ' + String(text).slice(0, 500);
     try {
-      if (!(navigator.sendBeacon && navigator.sendBeacon('/__jg/log', body))) {
+      if (!(navigator.sendBeacon && navigator.sendBeacon(BASE + '/__jg/log', body))) {
         var x = new XMLHttpRequest();
-        x.open('POST', '/__jg/log');
+        x.open('POST', BASE + '/__jg/log');
         x.send(body);
       }
     } catch (e) { /* ignora */ }
@@ -42,7 +44,7 @@
     tlog('info', 'pagina avviata ' + location.pathname +
       ' (crossOriginIsolated=' + (window.crossOriginIsolated ? 'si' : 'no') +
       ', SharedArrayBuffer=' + (typeof SharedArrayBuffer !== 'undefined' ? 'si' : 'no') + ')');
-    setInterval(function () { try { navigator.sendBeacon('/__jg/ping', '1'); } catch (e) { /* ignora */ } }, 5000);
+    setInterval(function () { try { navigator.sendBeacon(BASE + '/__jg/ping', '1'); } catch (e) { /* ignora */ } }, 5000);
   }
 
   /* ---------------------------------------------------------- frame interni: inoltrano solo F10 */
@@ -53,6 +55,111 @@
     }, true);
     return;
   }
+
+  /* ---------------------------------------------------------- salvataggi su disco
+     Copia localStorage e IndexedDB del gioco in games/<gioco>/saves/ (il launcher li ripristina all'avvio). */
+  var _fetch = window.fetch.bind(window);
+  var SAVE_URL = BASE + '/__jg/save';
+  var sz = 0, MAX_DB = 50 * 1024 * 1024;
+  var again = false, timer = null, lastLS = '', runP = null;
+
+  function bufToB64(buf) {
+    var u = new Uint8Array(buf), s = '';
+    for (var i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+    sz += s.length;
+    return btoa(s);
+  }
+  async function enc(v) {
+    if (v === undefined) return { $: 'undef' };
+    if (v === null || typeof v === 'boolean') return v;
+    if (typeof v === 'string') { sz += v.length; return v; }
+    if (typeof v === 'number') return isFinite(v) ? v : { $: 'num', d: String(v) };
+    if (v instanceof Date) return { $: 'date', d: v.getTime() };
+    if (v instanceof ArrayBuffer) return { $: 'ab', d: bufToB64(v) };
+    if (ArrayBuffer.isView(v)) return { $: 'ta', t: v.constructor.name, d: bufToB64(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)) };
+    if (typeof Blob !== 'undefined' && v instanceof Blob) return { $: 'blob', type: v.type, d: bufToB64(await v.arrayBuffer()) };
+    if (Array.isArray(v)) { var a = []; for (var i = 0; i < v.length; i++) a.push(await enc(v[i])); return { $: 'a', d: a }; }
+    if (typeof v === 'object') { var o = {}, ks = Object.keys(v); for (var j = 0; j < ks.length; j++) o[ks[j]] = await enc(v[ks[j]]); return { $: 'o', d: o }; }
+    return null;
+  }
+  function openDb(name) {
+    return new Promise(function (res, rej) {
+      var rq = indexedDB.open(name);
+      rq.onsuccess = function () { res(rq.result); };
+      rq.onerror = function () { rej(rq.error); };
+    });
+  }
+  async function dumpIDB() {
+    if (!indexedDB.databases) return [];
+    var out = [], list = await indexedDB.databases();
+    for (var n = 0; n < list.length; n++) {
+      var name = list[n].name;
+      if (!name || /UnityCache/i.test(name)) continue;
+      try {
+        sz = 0;
+        var db = await openDb(name), stores = [], names = Array.from(db.objectStoreNames);
+        for (var k = 0; k < names.length; k++) {
+          var tx = db.transaction(names[k], 'readonly'), st = tx.objectStore(names[k]);
+          var idxs = Array.from(st.indexNames).map(function (iname) {
+            var ix = st.index(iname);
+            return { name: iname, keyPath: ix.keyPath, unique: ix.unique, multiEntry: ix.multiEntry };
+          });
+          var raw = await new Promise(function (res, rej) {
+            var recs = [], rq = st.openCursor();
+            rq.onsuccess = function () { var c = rq.result; if (!c) { res(recs); return; } recs.push([c.key, c.value]); c.continue(); };
+            rq.onerror = function () { rej(rq.error); };
+          });
+          var records = [];
+          for (var r = 0; r < raw.length; r++) records.push([await enc(raw[r][0]), await enc(raw[r][1])]);
+          stores.push({ name: names[k], keyPath: st.keyPath, autoIncrement: st.autoIncrement, indexes: idxs, records: records });
+          if (sz > MAX_DB) break;
+        }
+        var ver = db.version;
+        db.close();
+        if (sz > MAX_DB) { tlog('salvataggio', 'database "' + name + '" troppo grande, non copiato'); continue; }
+        out.push({ name: name, version: ver, stores: stores });
+      } catch (e) { tlog('salvataggio', 'database "' + name + '": ' + (e && e.message || e)); }
+    }
+    return out;
+  }
+  function schedule(ms) { clearTimeout(timer); timer = setTimeout(function () { snapshot(); }, ms || 2000); }
+  function snapshot() {
+    if (runP) { again = true; return runP; }
+    runP = (async function () {
+      try {
+        var ls = {};
+        for (var i = 0; i < localStorage.length; i++) { var key = localStorage.key(i); ls[key] = localStorage.getItem(key); }
+        var idb = await dumpIDB();
+        var r = await _fetch(SAVE_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ v: 1, t: Date.now(), ls: ls, idb: idb }) });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+      } catch (e) { tlog('salvataggio', 'non riuscito: ' + (e && e.message || e)); }
+    })().then(function () { runP = null; if (again) { again = false; schedule(300); } });
+    return runP;
+  }
+  async function flush() {
+    if (runP) { try { await runP; } catch (e) { /* ignora */ } }
+    await snapshot();
+  }
+  ['put', 'add', 'delete', 'clear'].forEach(function (m) {
+    var o = IDBObjectStore.prototype[m];
+    IDBObjectStore.prototype[m] = function () { schedule(); return o.apply(this, arguments); };
+  });
+  ['update', 'delete'].forEach(function (m) {
+    var o = IDBCursor.prototype[m];
+    IDBCursor.prototype[m] = function () { schedule(); return o.apply(this, arguments); };
+  });
+  ['setItem', 'removeItem', 'clear'].forEach(function (m) {
+    var o = Storage.prototype[m];
+    Storage.prototype[m] = function () { if (this === window.localStorage) schedule(); return o.apply(this, arguments); };
+  });
+  setInterval(function () {
+    try {
+      var s = JSON.stringify(Object.keys(localStorage).map(function (k) { return [k, localStorage.getItem(k)]; }));
+      if (s !== lastLS) { lastLS = s; schedule(); }
+    } catch (e) { /* ignora */ }
+  }, 3000);
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') snapshot(); });
 
   /* ---------------------------------------------------------- menu sopra al gioco */
   var host = null, root = null, isOpen = false, fsBtn = null;
@@ -98,8 +205,8 @@
         else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(function () {});
         toggle(false);
       } else if (a === 'lib') {
-        try { window.close(); } catch (x) { /* ignora */ }
-        setTimeout(function () { location.href = LAUNCHER; }, 400);
+        var go = function () { location.href = LAUNCHER; };
+        Promise.race([flush(), new Promise(function (r) { setTimeout(r, 10000); })]).then(go, go);
       }
     });
   }

@@ -11,6 +11,7 @@ GAMES_DIR = APP_DIR / "games"
 TOOLS_DIR = APP_DIR / "tools"
 UI_DIR = APP_DIR / "ui"
 DATA_DIR = APP_DIR / "data"
+MODS_DIR = APP_DIR / "mods"
 LIB_FILE = APP_DIR / "library.json"
 CFG_FILE = APP_DIR / "config.json"
 VERSION_FILE = APP_DIR / "VERSION"
@@ -25,7 +26,7 @@ _lock = threading.Lock()
 
 
 def ensure_dirs() -> None:
-    for d in (GAMES_DIR, TOOLS_DIR, DATA_DIR):
+    for d in (GAMES_DIR, TOOLS_DIR, DATA_DIR, MODS_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
 

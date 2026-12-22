@@ -259,3 +259,13 @@ body.sb-open #sidebar { transform: none; visibility: visible; }
 .good { color: #7ee2a0; }
 .new { color: var(--accent); }
 .toollist { margin: 0 0 14px 18px; line-height: 1.8; }
+
+/* ------------------------------------------------------------ mod */
+.mh { font-weight: 700; margin: 4px 0 8px; }
+.modlist { display: flex; flex-direction: column; gap: 6px; margin-bottom: 16px; }
+.modrow {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--raise);
+}
+.modrow small { margin-left: 8px; color: var(--dim); }
+select.field { appearance: auto; }
